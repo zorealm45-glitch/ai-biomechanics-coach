@@ -1,10 +1,13 @@
 import streamlit as st
 import cv2
 import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import tempfile
+import urllib.request
 import os
 
 # إعدادات الصفحة
@@ -27,15 +30,35 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# تهيئة MediaPipe Pose
-import mediapipe as mp
-from mediapipe.python.solutions import pose as mp_pose
-from mediapipe.python.solutions import drawing_utils as mp_drawing
+# تحميل موديل MediaPipe Pose Landmarker الرسمي تلقائياً
+MODEL_PATH = "pose_landmarker_lite.task"
+MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+
+@st.cache_resource
+def load_pose_detector():
+    if not os.path.exists(MODEL_PATH):
+        urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+    base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
+    options = vision.PoseLandmarkerOptions(
+        base_options=base_options,
+        output_segmentation_masks=False,
+        min_pose_detection_confidence=0.5,
+        min_tracking_confidence=0.5
+    )
+    return vision.PoseLandmarker.create_from_options(options)
+
+# نقاط الربط الأساسية للهيكل العظمي
+POSE_CONNECTIONS = [
+    (11, 12), (11, 13), (13, 15), (12, 14), (14, 16),
+    (11, 23), (12, 24), (23, 24), (23, 25), (25, 27),
+    (24, 26), (26, 28), (27, 29), (28, 30), (29, 31), (30, 32)
+]
+
 def calculate_angle(a, b, c):
     """حساب الزاوية بالدرجات بين ثلاث نقاط (مفاصل)"""
-    a = np.array(a)  # المفصل الأول
-    b = np.array(b)  # المفصل الأوسط (رأس الزاوية)
-    c = np.array(c)  # المفصل الثالث
+    a = np.array(a)
+    b = np.array(b)
+    c = np.array(c)
 
     radians = np.arctan2(c[1] - b[1], c[0] - b[0]) - np.arctan2(a[1] - b[1], a[0] - b[0])
     angle = np.abs(radians * 180.0 / np.pi)
@@ -46,7 +69,7 @@ def calculate_angle(a, b, c):
 
 def evaluate_form(exercise, knee_angle, hip_angle, elbow_angle):
     """تقييم وضعية الجسم وحساب نسبة خطر الإصابة"""
-    risk_score = 15  # النسبة الأساسية المنخفضة
+    risk_score = 15
     feedback = []
 
     if exercise == "Squat / Jumping (تحليل الركبة والحوض)":
@@ -94,197 +117,50 @@ def evaluate_form(exercise, knee_angle, hip_angle, elbow_angle):
     risk_score = min(risk_score, 95)
     return risk_score, feedback
 
-def process_frame(image, pose_detector, exercise):
+def process_frame(image, detector, exercise):
     """معالجة صورة أو إطار فيديو واستخراج الزوايا"""
     image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    results = pose_detector.process(image_rgb)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=image_rgb)
+    results = detector.detect(mp_image)
     annotated_image = image.copy()
 
     metrics = None
-    if results.pose_landmarks:
-        landmarks = results.pose_landmarks.landmark
+    if results.pose_landmarks and len(results.pose_landmarks) > 0:
+        landmarks = results.pose_landmarks[0]
         h, w, _ = image.shape
 
-        # استخراج إحداثيات الجانب الأيسر (أو الأوضح)
-        shoulder = [landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].x * w,
-                    landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].y * h]
-        elbow = [landmarks[mp_pose.PoseLandmark.LEFT_ELBOW.value].x * w,
-                 landmarks[mp_pose.PoseLandmark.LEFT_ELBOW.value].y * h]
-        wrist = [landmarks[mp_pose.PoseLandmark.LEFT_WRIST.value].x * w,
-                 landmarks[mp_pose.PoseLandmark.LEFT_WRIST.value].y * h]
-        hip = [landmarks[mp_pose.PoseLandmark.LEFT_HIP.value].x * w,
-               landmarks[mp_pose.PoseLandmark.LEFT_HIP.value].y * h]
-        knee = [landmarks[mp_pose.PoseLandmark.LEFT_KNEE.value].x * w,
-                landmarks[mp_pose.PoseLandmark.LEFT_KNEE.value].y * h]
-        ankle = [landmarks[mp_pose.PoseLandmark.LEFT_ANKLE.value].x * w,
-                 landmarks[mp_pose.PoseLandmark.LEFT_ANKLE.value].y * h]
+        # إحداثيات المفاصل (الجانب الأيسر: 11 الكتف، 13 الكوع، 15 الرسغ، 23 الحوض، 25 الركبة، 27 الكاحل)
+        shoulder = [landmarks[11].x * w, landmarks[11].y * h]
+        elbow = [landmarks[13].x * w, landmarks[13].y * h]
+        wrist = [landmarks[15].x * w, landmarks[15].y * h]
+        hip = [landmarks[23].x * w, landmarks[23].y * h]
+        knee = [landmarks[25].x * w, landmarks[25].y * h]
+        ankle = [landmarks[27].x * w, landmarks[27].y * h]
 
-        # حساب الزوايا
         knee_angle = calculate_angle(hip, knee, ankle)
         hip_angle = calculate_angle(shoulder, hip, knee)
         elbow_angle = calculate_angle(shoulder, elbow, wrist)
 
         risk_score, feedback = evaluate_form(exercise, knee_angle, hip_angle, elbow_angle)
 
-        # رسم الهيكل العظمي على الصورة
-        mp_drawing.draw_landmarks(
-            annotated_image,
-            results.pose_landmarks,
-            mp_pose.POSE_CONNECTIONS,
-            mp_drawing.DrawingSpec(color=(0, 212, 255), thickness=3, circle_radius=4),
-            mp_drawing.DrawingSpec(color=(255, 75, 75), thickness=2, circle_radius=2)
-        )
+        # رسم خطوط الهيكل العظمي
+        for start_idx, end_idx in POSE_CONNECTIONS:
+            pt1 = (int(landmarks[start_idx].x * w), int(landmarks[start_idx].y * h))
+            pt2 = (int(landmarks[end_idx].x * w), int(landmarks[end_idx].y * h))
+            cv2.line(annotated_image, pt1, pt2, (0, 212, 255), 3)
+
+        # رسم نقاط المفاصل
+        for idx in [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]:
+            cx, cy = int(landmarks[idx].x * w), int(landmarks[idx].y * h)
+            cv2.circle(annotated_image, (cx, cy), 5, (255, 75, 75), -1)
 
         # كتابة الزوايا على الصورة
-        cv2.putText(annotated_image, f"Knee: {knee_angle} deg", tuple(np.multiply(knee, [1, 1]).astype(int)),
+        cv2.putText(annotated_image, f"Knee: {knee_angle} deg", (int(knee[0]), int(knee[1])),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
-        cv2.putText(annotated_image, f"Hip: {hip_angle} deg", tuple(np.multiply(hip, [1, 1]).astype(int)),
+        cv2.putText(annotated_image, f"Hip: {hip_angle} deg", (int(hip[0]), int(hip[1])),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 170), 2, cv2.LINE_AA)
 
         metrics = {
             "knee_angle": knee_angle,
             "hip_angle": hip_angle,
-            "elbow_angle": elbow_angle,
-            "risk_score": risk_score,
-            "feedback": feedback
-        }
-
-    return annotated_image, metrics
-
-# ================= واجهة المستخدم =================
-st.title("🏃‍♂️ AI Biomechanics & Injury Prevention Coach")
-st.markdown("نظام ذكاء اصطناعي لتحليل الميكانيكا الحيوية لحركة الرياضيين، قياس زوايا المفاصل، والتنبؤ بمخاطر الإصابات.")
-
-# القائمة الجانبية
-with st.sidebar:
-    st.header("⚙️ إعدادات التحليل")
-    exercise_type = st.selectbox(
-        "اختر نوع الحركة / التمرين:",
-        [
-            "Squat / Jumping (تحليل الركبة والحوض)",
-            "Running / Sprint (تحليل الجري والعدو)",
-            "Football Kick / Shooting (تسديد الكرة)"
-        ]
-    )
-    input_mode = st.radio("نوع الملف المرفوع:", ["فيديو (MP4 / MOV)", "صورة (JPG / PNG)"])
-    st.info("💡 نصيحة: للحصول على أدق قياس للزوايا، يُفضل أن يكون التصوير من الجانب (Side View) وبإضاءة واضحة.")
-
-uploaded_file = st.file_uploader(
-    "ارفع فيديو أو صورة للاعب أثناء الأداء",
-    type=["mp4", "mov", "avi", "jpg", "jpeg", "png"]
-)
-
-if uploaded_file is not None:
-    if input_mode == "صورة (JPG / PNG)" and uploaded_file.type.startswith("image"):
-        file_bytes = np.asarray(bytearray(uploaded_file.read()), dtype=np.uint8)
-        img = cv2.imdecode(file_bytes, 1)
-
-        with mp_pose.Pose(static_image_mode=True, min_detection_confidence=0.5) as pose:
-            processed_img, metrics = process_frame(img, pose, exercise_type)
-
-        col1, col2 = st.columns([1.2, 1])
-        with col1:
-            st.subheader("🎯 تحليل الهيكل العظمي (Pose Estimation)")
-            st.image(cv2.cvtColor(processed_img, cv2.COLOR_BGR2RGB), use_container_width=True)
-
-        with col2:
-            st.subheader("📊 التقرير البيوميكانيكي")
-            if metrics:
-                m1, m2, m3 = st.columns(3)
-                m1.metric("زاوية الركبة", f"{metrics['knee_angle']}°")
-                m2.metric("زاوية الحوض", f"{metrics['hip_angle']}°")
-                m3.metric("زاوية الكوع", f"{metrics['elbow_angle']}°")
-
-                st.markdown("---")
-                risk = metrics["risk_score"]
-                st.subheader(f"مؤشر خطر الإصابة: {risk}%")
-                st.progress(risk / 100)
-
-                st.subheader("💡 التوصيات الفنية:")
-                for item in metrics["feedback"]:
-                    st.write(item)
-            else:
-                st.error("لم يتم التعرف على جسم اللاعب بوضوح. جرب صورة يظهر فيها الجسم بالكامل.")
-
-    elif input_mode == "فيديو (MP4 / MOV)" and uploaded_file.type.startswith("video"):
-        tfile = tempfile.NamedTemporaryFile(delete=False)
-        tfile.write(uploaded_file.read())
-
-        cap = cv2.VideoCapture(tfile.name)
-        stframe = st.empty()
-        history = []
-        frame_idx = 0
-
-        with st.spinner("جاري تحليل إطارات الفيديو واستخراج البيانات الحيوية..."):
-            with mp_pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5) as pose:
-                while cap.isOpened():
-                    ret, frame = cap.read()
-                    if not ret:
-                        break
-                    
-                    # معالجة إطار كل 3 إطارات لتسريع الأداء على السحابة
-                    if frame_idx % 3 == 0:
-                        processed_frame, metrics = process_frame(frame, pose, exercise_type)
-                        stframe.image(cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB), use_container_width=True)
-
-                        if metrics:
-                            history.append({
-                                "Frame": frame_idx,
-                                "Knee Angle (°)": metrics["knee_angle"],
-                                "Hip Angle (°)": metrics["hip_angle"],
-                                "Elbow Angle (°)": metrics["elbow_angle"],
-                                "Injury Risk (%)": metrics["risk_score"]
-                            })
-                            last_feedback = metrics["feedback"]
-                    frame_idx += 1
-
-        cap.release()
-        os.remove(tfile.name)
-
-        if history:
-            df = pd.DataFrame(history)
-            st.success("✅ اكتمل تحليل الفيديو بنجاح!")
-
-            # ملخص الأرقام
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("متوسط زاوية الركبة", f"{round(df['Knee Angle (°)'].mean(), 1)}°")
-            c2.metric("متوسط زاوية الحوض", f"{round(df['Hip Angle (°)'].mean(), 1)}°")
-            c3.metric("أقصى زاوية ركبة", f"{df['Knee Angle (°)'].max()}°")
-            avg_risk = round(df["Injury Risk (%)"].mean(), 1)
-            c4.metric("متوسط خطر الإصابة", f"{avg_risk}%")
-
-            # رسم بياني لتغير الزوايا مع الوقت
-            st.subheader("📈 منحنى تغير زوايا المفاصل أثناء الحركة")
-            fig = px.line(
-                df,
-                x="Frame",
-                y=["Knee Angle (°)", "Hip Angle (°)", "Elbow Angle (°)"],
-                labels={"value": "الزاوية (درجة)", "Frame": "تسلسل الحركة (Frame)", "variable": "المفصل"},
-                template="plotly_dark"
-            )
-            st.plotly_chart(fig, use_container_width=True)
-
-            # التوصيات النهائية وتحميل التقرير
-            st.subheader("📋 التقييم الفني والتوصيات")
-            for fb in last_feedback:
-                st.write(fb)
-
-            csv = df.to_csv(index=False).encode('utf-8')
-            st.download_button(
-                label="📥 تحميل بيانات التحليل (CSV Report)",
-                data=csv,
-                file_name="biomechanics_analysis_report.csv",
-                mime="text/csv"
-            )
-        else:
-            st.warning("لم يتم اكتشاف حركة واضحة في الفيديو، تأكد من ظهور اللاعب بالكامل في الكادر.")
-    else:
-        st.warning("⚠️ تأكد من تطابق نوع الملف المرفوع مع الاختيار في القائمة الجانبية (صورة أو فيديو).")
-else:
-    st.markdown("""
-    ### 🚀 كيف يعمل التطبيق؟
-    1. اختر **نوع التمرين** من القائمة الجانبية.
-    2. ارفع **صورة أو فيديو قصير** للاعب أثناء التمرين.
-    3. يقوم الذكاء الاصطناعي برسم **33 نقطة مفصلية (Landmarks)** وحساب الزوايا بدقة.
-    4. تحصل فوراً على **مؤشر خطر الإصابة**، رسم بياني لتطور الحركة، وتقرير قابل للتحميل.
-    """)
+            "elbow_angle": elbow
