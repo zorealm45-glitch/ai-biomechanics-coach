@@ -28,9 +28,9 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # تهيئة MediaPipe Pose
-mp_pose = mp.solutions.pose
-mp_drawing = mp.solutions.drawing_utils
-
+import mediapipe as mp
+from mediapipe.python.solutions import pose as mp_pose
+from mediapipe.python.solutions import drawing_utils as mp_drawing
 def calculate_angle(a, b, c):
     """حساب الزاوية بالدرجات بين ثلاث نقاط (مفاصل)"""
     a = np.array(a)  # المفصل الأول
