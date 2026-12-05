@@ -1,6 +1,6 @@
 streamlit
 opencv-python-headless
-mediapipe==0.10.14
-numpy<2.0.0
+mediapipe
+numpy
 pandas
 plotly
